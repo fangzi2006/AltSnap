@@ -1,0 +1,395 @@
+name: Build AltSnap (x64)
+
+on:
+  push:
+    branches: [ci]
+  workflow_dispatch:
+    inputs:
+      build_ref:
+        description: "Optional branch, tag, or commit SHA to build (defaults to current branch)"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish build artifacts as a GitHub Pre-release"
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: "Optional Release tag (defaults to v<APP_VERSION>-<short_sha>)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-x64-${{ github.ref }}-${{ inputs.build_ref || 'default' }}
+  cancel-in-progress: true
+
+env:
+  TDM_GCC_VERSION: "10.3.0-2"
+  TDM_GCC_URL: "https://github.com/jmeubank/tdm-gcc/releases/download/v10.3.0-tdm64-2/tdm64-gcc-10.3.0-2.exe"
+  NSIS_VERSION: "2.51"
+  NSIS_URL: "https://sourceforge.net/projects/nsis/files/NSIS%202/2.51/nsis-2.51.zip/download"
+
+jobs:
+  build-x64:
+    name: Build x64 (TDM-GCC 10.3 + NSIS 2.51)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.build_ref || github.ref }}
+
+      - name: Resolve version and artifact metadata
+        id: meta
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $res = Get-Content resource.h -Raw
+          if ($res -notmatch '#define\s+APP_VERSION\s+(?:L|TEXT\()?"([^"]+)"') {
+            throw "Could not extract APP_VERSION from resource.h"
+          }
+          $appVersion = $Matches[1]
+          $commitSha = (git rev-parse HEAD).Trim()
+          $shortSha = (git rev-parse --short HEAD).Trim()
+          $commitDate = (git show -s --format=%cs HEAD).Trim()
+          $commitSubject = (git show -s --format=%s HEAD).Trim()
+
+          $portableName = "AltSnap-$appVersion-x64-$shortSha-portable.zip"
+          $installerName = "AltSnap-$appVersion-x64-$shortSha-inst.exe"
+          $customTag = "${{ inputs.release_tag }}".Trim()
+          $releaseTag = if ($customTag) { $customTag } else { "v$appVersion-$shortSha" }
+
+          @(
+            "app_version=$appVersion"
+            "commit_sha=$commitSha"
+            "short_sha=$shortSha"
+            "commit_date=$commitDate"
+            "commit_subject=$commitSubject"
+            "portable_name=$portableName"
+            "installer_name=$installerName"
+            "release_tag=$releaseTag"
+          ) | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+          Write-Host "Version : $appVersion"
+          Write-Host "Commit  : $shortSha ($commitDate) - $commitSubject"
+          Write-Host "Portable: $portableName"
+          Write-Host "Installer: $installerName"
+
+      - name: Restore UTF-16LE-BOM encoding for Lang files and AltSnap.dni
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          $utf16leBom = [System.Text.UnicodeEncoding]::new($false, $true)
+          $utf16beBom = [System.Text.UnicodeEncoding]::new($true, $true)
+
+          $rawCount = 0
+          $convCount = 0
+          $files = git -c core.quotePath=false ls-files -- AltSnap.dni Lang/
+          foreach ($f in $files) {
+            if ([string]::IsNullOrWhiteSpace($f)) { continue }
+
+            $psi = [System.Diagnostics.ProcessStartInfo]::new('git')
+            $psi.ArgumentList.Add('cat-file')
+            $psi.ArgumentList.Add('blob')
+            $psi.ArgumentList.Add("HEAD:$f")
+            $psi.RedirectStandardOutput = $true
+            $psi.UseShellExecute = $false
+
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $ms = [System.IO.MemoryStream]::new()
+            $proc.StandardOutput.BaseStream.CopyTo($ms)
+            $proc.WaitForExit()
+            if ($proc.ExitCode -ne 0) {
+              throw "git cat-file failed for $f"
+            }
+
+            $bytes = $ms.ToArray()
+            $fullPath = Join-Path (Get-Location) $f
+
+            if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+              [System.IO.File]::WriteAllBytes($fullPath, $bytes)
+              $rawCount++
+            } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+              $text = $utf16beBom.GetString($bytes).TrimStart([char]0xFEFF) -replace "`r?`n", "`r`n"
+              [System.IO.File]::WriteAllText($fullPath, $text, $utf16leBom)
+              $convCount++
+            } else {
+              $text = $utf8.GetString($bytes).TrimStart([char]0xFEFF) -replace "`r?`n", "`r`n"
+              [System.IO.File]::WriteAllText($fullPath, $text, $utf16leBom)
+              $convCount++
+            }
+          }
+
+          Write-Host "Restored $rawCount raw UTF-16LE-BOM file(s) and converted $convCount file(s)."
+
+      - name: Cache TDM-GCC ${{ env.TDM_GCC_VERSION }}
+        id: cache-tdm
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/TDM-GCC-64
+          key: tdm-gcc-${{ env.TDM_GCC_VERSION }}-x64-v1
+
+      - name: Install TDM-GCC ${{ env.TDM_GCC_VERSION }}
+        if: steps.cache-tdm.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $tdmExe = Join-Path $env:RUNNER_TEMP "tdm64-gcc.exe"
+          $tdmDir = Join-Path $env:RUNNER_TEMP "TDM-GCC-64"
+          New-Item -ItemType Directory -Force -Path $tdmDir | Out-Null
+
+          Write-Host "Downloading TDM-GCC $env:TDM_GCC_VERSION..."
+          curl.exe --fail --silent --show-error --location --retry 3 --retry-delay 5 --retry-all-errors -o $tdmExe $env:TDM_GCC_URL
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download TDM-GCC" }
+
+          7z e $tdmExe "-o$tdmDir" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract TDM-GCC installer" }
+          7z e "$tdmDir\*.tar.xz" "-o$tdmDir" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract TDM-GCC .tar.xz archives" }
+          7z x "$tdmDir\*.tar" "-o$tdmDir" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract TDM-GCC .tar archives" }
+
+          Remove-Item -Force -ErrorAction SilentlyContinue $tdmExe, "$tdmDir\*.tar.xz", "$tdmDir\*.tar"
+
+      - name: Add TDM-GCC to PATH
+        run: |
+          "$env:RUNNER_TEMP\TDM-GCC-64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build x64 binaries with MakefileX64
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          Write-Host "Using compiler: $((Get-Command gcc).Source)"
+          gcc --version
+
+          $makefile = Get-Content MakefileX64 -Raw
+          if ($makefile -match '-mdll(?!\s+-lshell32)') {
+            Write-Host "Patching MakefileX64 to link -lshell32 for hooks.dll"
+            $makefile = $makefile -replace '-mdll', '-mdll -lshell32'
+            Set-Content MakefileX64 $makefile -NoNewline
+          }
+
+          mingw32-make -fMakefileX64 -j$env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) {
+            throw "mingw32-make failed with exit code $LASTEXITCODE"
+          }
+
+          foreach ($bin in @('AltSnap.exe', 'hooks.dll')) {
+            if (-not (Test-Path $bin)) {
+              throw "Expected build output not found: $bin"
+            }
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $bin))
+            if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+              throw "Invalid PE header in $bin"
+            }
+            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            if ($machine -ne 0x8664) {
+              throw "$bin is not an x64 PE binary (machine=0x$($machine.ToString('X4')))"
+            }
+            Write-Host ("Verified x64 PE: {0} ({1:N1} KB)" -f $bin, ($bytes.Length / 1KB))
+          }
+
+      - name: Package portable archive
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $stageDir = Join-Path (Get-Location) "out/portable"
+          $outDir = Join-Path (Get-Location) "out"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $requiredFiles = @(
+            'AltSnap.exe'
+            'hooks.dll'
+            'AltSnap.dni'
+            'AltSnap.txt'
+            'AltSnap.xml'
+            'License.txt'
+          )
+          foreach ($f in $requiredFiles) {
+            if (-not (Test-Path $f)) {
+              throw "Required portable file missing: $f"
+            }
+            Copy-Item $f $stageDir/
+          }
+
+          $optionalItems = @('sch_On.bat', 'sch_Off.bat', 'Lang', 'Themes')
+          foreach ($item in $optionalItems) {
+            if (Test-Path $item) {
+              Copy-Item $item $stageDir/ -Recurse
+            }
+          }
+
+          $zipPath = Join-Path $outDir "${{ steps.meta.outputs.portable_name }}"
+          Push-Location $stageDir
+          try {
+            7z a -tzip -mx=9 $zipPath * | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              throw "7z failed to create portable archive"
+            }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Cache NSIS ${{ env.NSIS_VERSION }}
+        id: cache-nsis
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/nsis-${{ env.NSIS_VERSION }}
+          key: nsis-${{ env.NSIS_VERSION }}-v1
+
+      - name: Install NSIS ${{ env.NSIS_VERSION }}
+        if: steps.cache-nsis.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $nsisZip = Join-Path $env:RUNNER_TEMP "nsis.zip"
+          $nsisDir = Join-Path $env:RUNNER_TEMP "nsis-$env:NSIS_VERSION"
+          New-Item -ItemType Directory -Force -Path $nsisDir | Out-Null
+
+          Write-Host "Downloading NSIS $env:NSIS_VERSION..."
+          curl.exe --fail --silent --show-error --location --retry 3 --retry-delay 5 --retry-all-errors -o $nsisZip $env:NSIS_URL
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download NSIS $env:NSIS_VERSION" }
+
+          7z x $nsisZip "-o$nsisDir" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract NSIS $env:NSIS_VERSION" }
+
+          Remove-Item -Force -ErrorAction SilentlyContinue $nsisZip
+
+      - name: Build NSIS ${{ env.NSIS_VERSION }} installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $appVersion = "${{ steps.meta.outputs.app_version }}"
+          $nsi = Get-Content altsnap.nsi -Raw
+          $nsi = $nsi -replace '(?m)^(\s*!define\s+APP_VERSION\s+)"[^"]+"', "`${1}`"$appVersion`""
+          Set-Content altsnap.nsi $nsi -NoNewline
+
+          $nsisDir = Join-Path $env:RUNNER_TEMP "nsis-$env:NSIS_VERSION"
+          $makensis = Get-ChildItem -Path $nsisDir -Filter "makensis.exe" -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $makensis) {
+            throw "makensis.exe not found under $nsisDir"
+          }
+
+          $beforeExe = @(Get-ChildItem -File -Filter "*.exe" | Select-Object -ExpandProperty Name)
+          & $makensis /V2 altsnap.nsi
+          if ($LASTEXITCODE -ne 0) {
+            throw "makensis failed with exit code $LASTEXITCODE"
+          }
+
+          $generated = @(Get-ChildItem -File -Filter "*.exe" | Where-Object { $_.Name -notin $beforeExe })
+          if ($generated.Count -ne 1) {
+            throw "Expected 1 generated installer .exe, found $($generated.Count)"
+          }
+
+          $destPath = Join-Path (Get-Location) "out/${{ steps.meta.outputs.installer_name }}"
+          Move-Item -Force $generated[0].FullName $destPath
+
+      - name: Generate SHA256 checksums and build summary
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $portableName = "${{ steps.meta.outputs.portable_name }}"
+          $installerName = "${{ steps.meta.outputs.installer_name }}"
+          $portablePath = Join-Path "out" $portableName
+          $installerPath = Join-Path "out" $installerName
+
+          $files = @($portablePath, $installerPath)
+          $checksumLines = @()
+          $summaryRows = @()
+
+          foreach ($path in $files) {
+            $item = Get-Item $path
+            $hash = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksumLines += "$hash  $($item.Name)"
+            $sizeKb = "{0:N1} KB" -f ($item.Length / 1KB)
+            $summaryRows += "| ``$($item.Name)`` | $sizeKb | ``$hash`` |"
+          }
+
+          $checksumPath = Join-Path "out" "SHA256SUMS.txt"
+          Set-Content -Path $checksumPath -Value ($checksumLines -join "`n") -Encoding ascii
+
+          $summary = @(
+            "### AltSnap x64 Build Summary"
+            ""
+            "- **Version**: ``${{ steps.meta.outputs.app_version }}``"
+            "- **Commit**: ``${{ steps.meta.outputs.short_sha }}`` (${{ steps.meta.outputs.commit_date }})"
+            "- **Compiler**: TDM-GCC ``$env:TDM_GCC_VERSION`` (x64)"
+            "- **Installer**: NSIS ``$env:NSIS_VERSION``"
+            ""
+            "| Artifact | Size | SHA256 |"
+            "| --- | ---: | --- |"
+          ) + $summaryRows
+
+          $summary -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload portable archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.portable_name }}
+          path: out/${{ steps.meta.outputs.portable_name }}
+          archive: false
+          retention-days: 30
+
+      - name: Upload NSIS installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.installer_name }}
+          path: out/${{ steps.meta.outputs.installer_name }}
+          archive: false
+          retention-days: 30
+
+      - name: Upload SHA256 checksums
+        uses: actions/upload-artifact@v7
+        with:
+          name: AltSnap-${{ steps.meta.outputs.app_version }}-x64-${{ steps.meta.outputs.short_sha }}-SHA256SUMS.txt
+          path: out/SHA256SUMS.txt
+          archive: false
+          retention-days: 30
+
+      - name: Publish GitHub Pre-release
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $tag = "${{ steps.meta.outputs.release_tag }}"
+          $title = "AltSnap ${{ steps.meta.outputs.app_version }} (${{ steps.meta.outputs.short_sha }})"
+          $portablePath = "out/${{ steps.meta.outputs.portable_name }}"
+          $installerPath = "out/${{ steps.meta.outputs.installer_name }}"
+          $checksumPath = "out/SHA256SUMS.txt"
+
+          $notes = @(
+            "Automated x64 build from commit ``${{ steps.meta.outputs.commit_sha }}`` (${{ steps.meta.outputs.commit_date }})."
+            ""
+            "### SHA256"
+            '```text'
+            (Get-Content $checksumPath -Raw).Trim()
+            '```'
+          ) -join "`n"
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists; uploading assets with --clobber..."
+            gh release upload $tag $portablePath $installerPath $checksumPath --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+          } else {
+            Write-Host "Creating pre-release $tag..."
+            gh release create $tag $portablePath $installerPath $checksumPath `
+              --target "${{ steps.meta.outputs.commit_sha }}" `
+              --title $title `
+              --notes $notes `
+              --prerelease
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }
