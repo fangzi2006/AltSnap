@@ -179,7 +179,8 @@ jobs:
             Set-Content MakefileX64 $makefile -NoNewline
           }
 
-          mingw32-make -fMakefileX64 -j$env:NUMBER_OF_PROCESSORS
+          $jobs = [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS)
+          mingw32-make -fMakefileX64 "-j$jobs"
           if ($LASTEXITCODE -ne 0) {
             throw "mingw32-make failed with exit code $LASTEXITCODE"
           }
@@ -188,7 +189,7 @@ jobs:
             if (-not (Test-Path $bin)) {
               throw "Expected build output not found: $bin"
             }
-            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $bin))
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $bin).Path)
             if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
               throw "Invalid PE header in $bin"
             }
@@ -220,13 +221,13 @@ jobs:
             if (-not (Test-Path $f)) {
               throw "Required portable file missing: $f"
             }
-            Copy-Item $f $stageDir/
+            Copy-Item -Path $f -Destination $stageDir
           }
 
           $optionalItems = @('sch_On.bat', 'sch_Off.bat', 'Lang', 'Themes')
           foreach ($item in $optionalItems) {
             if (Test-Path $item) {
-              Copy-Item $item $stageDir/ -Recurse
+              Copy-Item -Path $item -Destination $stageDir -Recurse
             }
           }
 
@@ -379,8 +380,13 @@ jobs:
             '```'
           ) -join "`n"
 
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
           gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($releaseExists) {
             Write-Host "Release $tag already exists; uploading assets with --clobber..."
             gh release upload $tag $portablePath $installerPath $checksumPath --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
